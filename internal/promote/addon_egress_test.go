@@ -317,6 +317,11 @@ func TestTheAPIEgressCarriesConfiguredIPBlocks(t *testing.T) {
 			t.Errorf("the API egress does not carry %q:\n%s", want, policy)
 		}
 	}
+	// 6443 doit figurer sur la règle de namespace et sur les deux blocs CIDR :
+	// après DNAT, la connexion arrive sur le port de l'API du nœud.
+	if n := strings.Count(policy, "port: 6443"); n < 3 {
+		t.Errorf("the API egress carries port 6443 %d times (namespace + 2 blocks expected):\n%s", n, policy)
+	}
 
 	helper := addonHelperNetworkPolicy("demo-postgres", "demo", "demo", "postgres", "dump", true,
 		[]string{"10.43.0.1/32"}, nil)

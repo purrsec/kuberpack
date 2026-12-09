@@ -260,6 +260,10 @@ func writeAddonDNSEgress(b *strings.Builder) {
 // supplémentaires couvrent les clusters où l'API ne tourne pas dans un pod
 // (sur K3s, c'est un processus de l'hôte : la règle de namespace ne
 // correspond à rien et les Jobs CNPG initdb reçoivent connection refused).
+// Les blocs portent 443 et 6443 : le trafic vers le ClusterIP de l'API est
+// dé-NATé vers l'adresse du nœud sur le port 6443 avant l'évaluation de la
+// policy, donc un bloc limité au 443 laisse passer le DNAT mais refuse la
+// connexion (observé : manager CNPG en CrashLoop, connection refused).
 func writeAddonAPIEgress(b *strings.Builder, blocks []string) {
 	b.WriteString("    - to:\n")
 	b.WriteString("        - namespaceSelector:\n")
@@ -278,6 +282,7 @@ func writeAddonAPIEgress(b *strings.Builder, blocks []string) {
 		b.WriteString("            cidr: " + block + "\n")
 		b.WriteString("      ports:\n")
 		b.WriteString("        - { protocol: TCP, port: 443 }\n")
+		b.WriteString("        - { protocol: TCP, port: 6443 }\n")
 	}
 }
 
