@@ -24,6 +24,9 @@ type Volume = spec.Volume
 type BuildOptions = spec.BuildOptions
 type Addon = spec.Addon
 type Backup = spec.Backup
+
+// ExternalS3Backup is the external object storage form of a backup policy.
+type ExternalS3Backup = spec.ExternalS3Backup
 type Policy = spec.Policy
 
 func BoolPtr(v bool) *bool { return spec.BoolPtr(v) }

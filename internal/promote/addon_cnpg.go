@@ -2,6 +2,7 @@ package promote
 
 import (
 	"fmt"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -108,11 +109,39 @@ func (cnpgEngine) Render(dir string, spec AddonSpec, platform Platform) (AddonRe
 	var objectStore string
 	// The Job that creates the bucket of the backups.
 	var bucketJob string
-	// The backups go to the object storage of the project. The
-	// credentials are references: they never pass through Kuberpack.
+	// The InfisicalStaticSecret that syncs external backup credentials,
+	// when the manifest declares their Infisical keys.
+	var backupSecret string
+	// usePlugin marks that the cluster must load the barman plugin: the
+	// destination is an ObjectStore, and the operator refuses the in-tree
+	// configuration and a plugin at the same time.
+	usePlugin := false
+	// The backups go to an object storage. The credentials are
+	// references: they never pass through Kuberpack.
 	if spec.Backup != nil {
-		storage := strings.TrimSpace(spec.Backup.S3)
-		if storage != "" {
+		if ext := spec.Backup.ExternalS3; ext != nil {
+			if err := validateExternalS3(ext); err != nil {
+				return AddonResult{}, err
+			}
+			if strings.TrimSpace(spec.Backup.S3) != "" {
+				return AddonResult{}, fmt.Errorf("the addon %q declares both backup.s3 and backup.externalS3: they are mutually exclusive",
+					sanitizeName(spec.Name))
+			}
+			store := name + "-store"
+			// L'egress vers l'extérieur est une liste de CIDR déclarée
+			// par le manifeste : une NetworkPolicy ne filtre pas un nom.
+			for _, cidr := range ext.EgressCIDRs {
+				egress.CIDRs = append(egress.CIDRs, addonEgressCIDR{CIDR: strings.TrimSpace(cidr), Ports: []int{443}})
+			}
+			objectStore = renderObjectStore(store, namespace, strings.TrimSpace(ext.DestinationPath),
+				strings.TrimSuffix(strings.TrimSpace(ext.Endpoint), "/"), ext.Secret,
+				"accessKeyId", "secretAccessKey", spec.Backup.Retention)
+			usePlugin = true
+			// Le bucket externe existe déjà : pas de Job de création.
+			if len(ext.InfisicalKeys) == 2 && p.InfisicalEnabled() {
+				backupSecret = renderExternalBackupSecret(ext, namespace, p)
+			}
+		} else if storage := strings.TrimSpace(spec.Backup.S3); storage != "" {
 			kind := spec.Siblings[sanitizeName(storage)]
 			if kind != "s3" {
 				return AddonResult{}, fmt.Errorf("the addon %q cannot be backed up to %q: it does not speak S3",
@@ -131,22 +160,26 @@ func (cnpgEngine) Render(dir string, spec AddonSpec, platform Platform) (AddonRe
 				AddonName: sanitizeName(storage),
 				Ports:     []int{objectStorePort, 443},
 			})
-			// Since CloudNativePG 1.27, the backups go through the
-			// barman plugin: the destination is an ObjectStore, and the
-			// cluster names the plugin and the store. The operator
-			// refuses the in-tree configuration and a plugin at the
-			// same time.
-			b.WriteString("  plugins:\n")
-			b.WriteString("    - name: " + barmanPluginName + "\n")
-			b.WriteString("      isWALArchiver: true\n")
-			b.WriteString("      parameters:\n")
-			b.WriteString("        barmanObjectName: " + store + "\n")
-			objectStore = renderObjectStore(store, namespace, sanitizeName(spec.Name), endpoint, secret, spec.Backup.Retention)
+			usePlugin = true
+			objectStore = renderObjectStore(store, namespace, "s3://"+sanitizeName(spec.Name)+"/", endpoint, secret,
+				"accessKeyId", "secretAccessKey", spec.Backup.Retention)
 			bucketJob = renderBucketJob(name+"-bucket", namespace, sanitizeName(spec.Project), sanitizeName(spec.Name), endpoint, secret)
 		} else if retention := strings.TrimSpace(spec.Backup.Retention); retention != "" {
 			b.WriteString("  backup:\n")
 			b.WriteString("    retentionPolicy: " + retention + "\n")
 		}
+	}
+
+	// Since CloudNativePG 1.27, the backups go through the barman
+	// plugin: the destination is an ObjectStore, and the cluster names
+	// the plugin and the store. The operator refuses the in-tree
+	// configuration and a plugin at the same time.
+	if usePlugin {
+		b.WriteString("  plugins:\n")
+		b.WriteString("    - name: " + barmanPluginName + "\n")
+		b.WriteString("      isWALArchiver: true\n")
+		b.WriteString("      parameters:\n")
+		b.WriteString("        barmanObjectName: " + name + "-store\n")
 	}
 
 	if err := writeAddonFiles(dir, addonFile{name: "database.yaml", content: b.String()}); err != nil {
@@ -159,6 +192,11 @@ func (cnpgEngine) Render(dir string, spec AddonSpec, platform Platform) (AddonRe
 	}
 	if bucketJob != "" {
 		if err := writeAddonFiles(dir, addonFile{name: "bucket-job.yaml", content: bucketJob}); err != nil {
+			return AddonResult{}, err
+		}
+	}
+	if backupSecret != "" {
+		if err := writeAddonFiles(dir, addonFile{name: "backup-secret.yaml", content: backupSecret}); err != nil {
 			return AddonResult{}, err
 		}
 	}
@@ -191,7 +229,7 @@ func (cnpgEngine) Render(dir string, spec AddonSpec, platform Platform) (AddonRe
 	// The scheduled backup: since CNPG 1.27 the operator does not create
 	// one any more, and a cluster without one is never backed up.
 	var scheduled string
-	if spec.Backup != nil && strings.TrimSpace(spec.Backup.S3) != "" {
+	if spec.Backup != nil && (strings.TrimSpace(spec.Backup.S3) != "" || spec.Backup.ExternalS3 != nil) {
 		scheduled = renderScheduledBackup(name, namespace, spec)
 		if err := writeAddonFiles(dir, addonFile{name: "scheduledbackup.yaml", content: scheduled}); err != nil {
 			return AddonResult{}, err
@@ -202,7 +240,13 @@ func (cnpgEngine) Render(dir string, spec AddonSpec, platform Platform) (AddonRe
 		resources = append(resources, "scheduledbackup.yaml")
 	}
 	if objectStore != "" {
-		resources = append(resources, "objectstore.yaml", "bucket-job.yaml")
+		resources = append(resources, "objectstore.yaml")
+		if bucketJob != "" {
+			resources = append(resources, "bucket-job.yaml")
+		}
+	}
+	if backupSecret != "" {
+		resources = append(resources, "backup-secret.yaml")
 	}
 	if err := writeAddonFiles(dir, addonFile{
 		name:    "kustomization.yaml",
@@ -323,7 +367,7 @@ const barmanPluginName = "barman-cloud.cloudnative-pg.io"
 // The destination is a resource of its own since CloudNativePG 1.27: the
 // credentials are references to a secret, they never pass through
 // Kuberpack.
-func renderObjectStore(name, namespace, database, endpoint, secret, retention string) string {
+func renderObjectStore(name, namespace, destinationPath, endpoint, secret, accessKeyIDKey, secretAccessKeyKey, retention string) string {
 	var b strings.Builder
 	b.WriteString("# Generated by Kuberpack from the project manifest.\n")
 	b.WriteString("# The destination of the backups of the database.\n")
@@ -337,18 +381,90 @@ func renderObjectStore(name, namespace, database, endpoint, secret, retention st
 		b.WriteString("  retentionPolicy: " + r + "\n")
 	}
 	b.WriteString("  configuration:\n")
-	b.WriteString("    destinationPath: s3://" + database + "/\n")
+	b.WriteString("    destinationPath: " + destinationPath + "\n")
 	b.WriteString("    endpointURL: " + endpoint + "\n")
 	b.WriteString("    s3Credentials:\n")
 	b.WriteString("      accessKeyId:\n")
 	b.WriteString("        name: " + secret + "\n")
-	b.WriteString("        key: accessKeyId\n")
+	b.WriteString("        key: " + accessKeyIDKey + "\n")
 	b.WriteString("      secretAccessKey:\n")
 	b.WriteString("        name: " + secret + "\n")
-	b.WriteString("        key: secretAccessKey\n")
+	b.WriteString("        key: " + secretAccessKeyKey + "\n")
 	b.WriteString("    wal:\n")
 	b.WriteString("      compression: gzip\n")
 	b.WriteString("      maxParallel: 2\n")
+	return b.String()
+}
+
+// validateExternalS3 guards the values that the generator writes raw
+// into YAML (endpoint, destination, secret name, CIDRs): anything with
+// whitespace or quotes would break out of the rendered line.
+func validateExternalS3(ext *ExternalS3Backup) error {
+	endpoint := strings.TrimSpace(ext.Endpoint)
+	if endpoint == "" || endpoint != ext.Endpoint || !strings.HasPrefix(endpoint, "https://") || strings.ContainsAny(endpoint, " \t\r\n\"'") {
+		return fmt.Errorf("backup.externalS3.endpoint %q must be an https:// URL without spaces", ext.Endpoint)
+	}
+	destination := strings.TrimSpace(ext.DestinationPath)
+	if destination != ext.DestinationPath || !strings.HasPrefix(destination, "s3://") || len(destination) <= len("s3://") || strings.ContainsAny(destination, " \t\r\n\"'") {
+		return fmt.Errorf("backup.externalS3.destinationPath %q must look like s3://bucket/prefix without spaces", ext.DestinationPath)
+	}
+	if ext.Secret == "" || sanitizeName(ext.Secret) != ext.Secret {
+		return fmt.Errorf("backup.externalS3.secret %q must be a plain DNS name", ext.Secret)
+	}
+	if len(ext.InfisicalKeys) != 0 && len(ext.InfisicalKeys) != 2 {
+		return fmt.Errorf("backup.externalS3.infisicalKeys must name exactly two keys [accessKeyId, secretAccessKey], got %d", len(ext.InfisicalKeys))
+	}
+	for _, key := range ext.InfisicalKeys {
+		if key == "" || strings.ContainsAny(key, " \t\r\n\"'") {
+			return fmt.Errorf("backup.externalS3.infisicalKeys entry %q is not a plain key name", key)
+		}
+	}
+	for _, cidr := range ext.EgressCIDRs {
+		cidr = strings.TrimSpace(cidr)
+		if _, err := netip.ParsePrefix(cidr); err == nil {
+			continue
+		}
+		if _, err := netip.ParseAddr(cidr); err == nil {
+			continue
+		}
+		return fmt.Errorf("backup.externalS3.egressCIDRs entry %q is neither a prefix nor an address", cidr)
+	}
+	return nil
+}
+
+// renderExternalBackupSecret renders the InfisicalStaticSecret that syncs
+// the external object storage credentials into the project namespace.
+// The values stay in Infisical; this object only references keys.
+func renderExternalBackupSecret(ext *ExternalS3Backup, namespace string, p Platform) string {
+	p = p.withDefaults()
+	var b strings.Builder
+	b.WriteString("# Generated by Kuberpack from the project manifest.\n")
+	b.WriteString("# External backup credentials, synced from Infisical; values never transit through Kuberpack.\n")
+	b.WriteString("apiVersion: secrets.infisical.com/v1beta1\n")
+	b.WriteString("kind: InfisicalStaticSecret\n")
+	b.WriteString("metadata:\n")
+	b.WriteString("  name: " + ext.Secret + "\n")
+	b.WriteString("  namespace: " + p.InfisicalNamespace + "\n")
+	b.WriteString("spec:\n")
+	b.WriteString("  infisicalAuthRef:\n")
+	b.WriteString("    name: " + p.InfisicalAuthRef + "\n")
+	b.WriteString("    namespace: " + p.InfisicalNamespace + "\n")
+	b.WriteString("  sources:\n")
+	b.WriteString("    - projectId: " + p.InfisicalProjectID + "\n")
+	b.WriteString("      environmentSlug: " + strconv.Quote(secretEnv(AppSpec{})) + "\n")
+	b.WriteString("      secretPath: " + p.InfisicalPath + "\n")
+	b.WriteString("  syncOptions:\n")
+	b.WriteString("    refreshInterval: 1m\n")
+	b.WriteString("  targets:\n")
+	b.WriteString("    - kind: Secret\n")
+	b.WriteString("      name: " + ext.Secret + "\n")
+	b.WriteString("      namespace: " + namespace + "\n")
+	b.WriteString("      creationPolicy: Orphan\n")
+	b.WriteString("      template:\n")
+	b.WriteString("        engineVersion: v1\n")
+	b.WriteString("        data:\n")
+	fmt.Fprintf(&b, "          accessKeyId: '{{ (index . %q).Value }}'\n", ext.InfisicalKeys[0])
+	fmt.Fprintf(&b, "          secretAccessKey: '{{ (index . %q).Value }}'\n", ext.InfisicalKeys[1])
 	return b.String()
 }
 

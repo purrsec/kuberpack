@@ -205,6 +205,15 @@ type addonEgress struct {
 	// Peers sont les autres addons que les pods peuvent joindre : le
 	// stockage des sauvegardes, ou la base qu'un dump lit.
 	Peers []addonEgressPeer
+	// CIDRs sont des destinations ipBlock explicites (stockage objet
+	// externe des backups) : une NetworkPolicy ne filtre pas un nom.
+	CIDRs []addonEgressCIDR
+}
+
+// addonEgressCIDR est une destination ipBlock d'egress et ses ports TCP.
+type addonEgressCIDR struct {
+	CIDR  string
+	Ports []int
 }
 
 // sortedTCPPorts rend les ports dans un ordre déterministe, sans doublon :
@@ -382,7 +391,28 @@ func addonNetworkPolicy(name, namespace, kind, addonName, project string, ports 
 	for _, peer := range egress.Peers {
 		writeAddonPeerEgress(&b, peer, project)
 	}
+	writeAddonCIDREgress(&b, egress.CIDRs)
 	return b.String()
+}
+
+// writeAddonCIDREgress écrit les règles ipBlock d'egress (destinations
+// explicites hors du cluster, par exemple un stockage objet externe).
+// Une règle sans port n'est jamais écrite.
+func writeAddonCIDREgress(b *strings.Builder, cidrs []addonEgressCIDR) {
+	for _, entry := range cidrs {
+		cidr := strings.TrimSpace(entry.CIDR)
+		if cidr == "" {
+			continue
+		}
+		var ports strings.Builder
+		if !writeTCPPorts(&ports, entry.Ports) {
+			continue
+		}
+		b.WriteString("    - to:\n")
+		b.WriteString("        - ipBlock:\n")
+		b.WriteString("            cidr: " + cidr + "\n")
+		b.WriteString(ports.String())
+	}
 }
 
 // addonHelperNetworkPolicy écrit l'egress d'un Job helper d'un addon (le

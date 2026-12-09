@@ -135,6 +135,32 @@ type Backup struct {
 	S3 string `yaml:"s3,omitempty" json:"s3,omitempty"`
 	// Retention is how long the backups are kept (30d, 7d...).
 	Retention string `yaml:"retention,omitempty" json:"retention,omitempty"`
+	// ExternalS3 describes backups to an object storage outside the
+	// project (endpoint, bucket and credentials are operator-owned).
+	// Mutually exclusive with S3.
+	ExternalS3 *ExternalS3Backup `yaml:"externalS3,omitempty" json:"externalS3,omitempty"`
+}
+
+// ExternalS3Backup describes backups to an external S3-compatible object
+// storage. The bucket must already exist; the credentials never transit
+// through Kuberpack (they are referenced, or synced from Infisical).
+type ExternalS3Backup struct {
+	// Endpoint is the base URL of the object storage (https://...).
+	Endpoint string `yaml:"endpoint"`
+	// DestinationPath is the full barman destination (s3://bucket/prefix).
+	DestinationPath string `yaml:"destinationPath"`
+	// Secret is the name of the Kubernetes Secret, in the project
+	// namespace, holding accessKeyId and secretAccessKey.
+	Secret string `yaml:"secret"`
+	// InfisicalKeys optionally names the two Infisical keys
+	// [accessKeyId, secretAccessKey] synced into Secret. When set, the
+	// generator writes the InfisicalStaticSecret; otherwise the Secret
+	// is assumed to pre-exist in the namespace.
+	InfisicalKeys []string `yaml:"infisicalKeys,omitempty"`
+	// EgressCIDRs are the ipBlock destinations allowed out of the addon
+	// pods on port 443 (a NetworkPolicy cannot filter by name). They are
+	// operator-declared: update them when the endpoint address changes.
+	EgressCIDRs []string `yaml:"egressCIDRs,omitempty"`
 }
 
 // Policy is the network policy of the project.

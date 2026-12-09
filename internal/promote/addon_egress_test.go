@@ -1,6 +1,8 @@
 package promote
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -250,6 +252,118 @@ func TestTheRenderedAddonsCloseTheirEgressAndLabelTheirHelpers(t *testing.T) {
 	kustomization := readFile(t, dir, "kustomization.yaml")
 	if !strings.Contains(kustomization, "helper-networkpolicy.yaml") {
 		t.Errorf("the helper policy is not activated:\n%s", kustomization)
+	}
+}
+
+// Un backup externe rend un ObjectStore sur l'endpoint déclaré, un
+// ScheduledBackup, l'egress CIDR et le secret sync depuis Infisical —
+// sans Job de création de bucket (il préexiste chez l'opérateur).
+func TestCNPGExternalS3Backup(t *testing.T) {
+	dir := t.TempDir()
+	engine, ok := AddonEngineFor("cnpg")
+	if !ok {
+		t.Fatal("the engine cnpg is not available")
+	}
+	if _, err := engine.Render(dir, AddonSpec{
+		Name:      "postgres",
+		Project:   "demo",
+		Namespace: "demo",
+		Backup: &Backup{Retention: "30d", ExternalS3: &ExternalS3Backup{
+			Endpoint:        "https://s3.example.test",
+			DestinationPath: "s3://backups/demo/postgres",
+			Secret:          "garage-backup",
+			InfisicalKeys:   []string{"backup-access-key-id", "backup-secret-access-key"},
+			EgressCIDRs:     []string{"203.0.113.10/32"},
+		}},
+		ServiceClients: []string{"web"},
+	}, Platform{InfisicalProjectID: "proj-1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	db := readFile(t, dir, "database.yaml")
+	if !strings.Contains(db, "barmanObjectName: demo-postgres-store") {
+		t.Errorf("the cluster does not name the external store:\n%s", db)
+	}
+	store := readFile(t, dir, "objectstore.yaml")
+	for _, want := range []string{
+		"endpointURL: https://s3.example.test",
+		"destinationPath: s3://backups/demo/postgres",
+		"name: garage-backup",
+		"key: accessKeyId",
+		"key: secretAccessKey",
+		"retentionPolicy: 30d",
+	} {
+		if !strings.Contains(store, want) {
+			t.Errorf("the external ObjectStore does not carry %q:\n%s", want, store)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "bucket-job.yaml")); !os.IsNotExist(err) {
+		t.Errorf("an external backup must not create its bucket, stat err = %v", err)
+	}
+	scheduled := readFile(t, dir, "scheduledbackup.yaml")
+	if !strings.Contains(scheduled, "kind: ScheduledBackup") {
+		t.Errorf("the scheduled backup is missing:\n%s", scheduled)
+	}
+	policy := readFile(t, dir, "networkpolicy.yaml")
+	parseNetworkPolicy(t, policy)
+	if !strings.Contains(policy, "cidr: 203.0.113.10/32") {
+		t.Errorf("the policy does not carry the external egress CIDR:\n%s", policy)
+	}
+	secret := readFile(t, dir, "backup-secret.yaml")
+	for _, want := range []string{
+		"name: garage-backup",
+		"projectId: proj-1",
+		`"backup-access-key-id"`,
+		`"backup-secret-access-key"`,
+		"accessKeyId:",
+		"secretAccessKey:",
+	} {
+		if !strings.Contains(secret, want) {
+			t.Errorf("the backup secret sync does not carry %q:\n%s", want, secret)
+		}
+	}
+	kustomization := readFile(t, dir, "kustomization.yaml")
+	for _, want := range []string{"objectstore.yaml", "scheduledbackup.yaml", "backup-secret.yaml"} {
+		if !strings.Contains(kustomization, want) {
+			t.Errorf("the kustomization does not list %q:\n%s", want, kustomization)
+		}
+	}
+	if strings.Contains(kustomization, "bucket-job.yaml") {
+		t.Errorf("the kustomization lists a bucket job for an external store:\n%s", kustomization)
+	}
+}
+
+// Un endpoint non-HTTPS ou une destination malformée sont refusés à la
+// compilation, pas découverts au premier backup.
+func TestCNPGExternalS3BackupValidation(t *testing.T) {
+	engine, ok := AddonEngineFor("cnpg")
+	if !ok {
+		t.Fatal("the engine cnpg is not available")
+	}
+	for name, ext := range map[string]*ExternalS3Backup{
+		"plain http": {
+			Endpoint: "http://s3.example.test", DestinationPath: "s3://backups/demo",
+			Secret: "garage-backup",
+		},
+		"bad destination": {
+			Endpoint: "https://s3.example.test", DestinationPath: "backups/demo",
+			Secret: "garage-backup",
+		},
+		"bad cidr": {
+			Endpoint: "https://s3.example.test", DestinationPath: "s3://backups/demo",
+			Secret: "garage-backup", EgressCIDRs: []string{"not-a-cidr"},
+		},
+		"one infisical key only": {
+			Endpoint: "https://s3.example.test", DestinationPath: "s3://backups/demo",
+			Secret: "garage-backup", InfisicalKeys: []string{"only-one"},
+		},
+	} {
+		if _, err := engine.Render(t.TempDir(), AddonSpec{
+			Name: "postgres", Project: "demo", Namespace: "demo",
+			Backup: &Backup{ExternalS3: ext},
+		}, Platform{}); err == nil {
+			t.Errorf("%s: Render succeeded, want an error", name)
+		}
 	}
 }
 

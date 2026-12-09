@@ -247,6 +247,29 @@ n'ont pas le meme disque.
 `rustfs`) : la base est sauvegardée vers ce stockage, avec les identifiants
 référencés et jamais écrits.
 
+`backup.externalS3` sauvegarde vers un stockage objet **externe** au projet
+(endpoint opéré par l'infrastructure, bucket préexistant) :
+
+```yaml
+    backup:
+      retention: 30d
+      externalS3:
+        endpoint: https://s3.example.test
+        destinationPath: s3://backups/demo/postgres
+        secret: garage-backup        # Secret du namespace (clés accessKeyId/secretAccessKey)
+        infisicalKeys: [backup-access-key-id, backup-secret-access-key]
+        egressCIDRs: ["203.0.113.10/32"]   # destinations ipBlock autorisées, port 443
+```
+
+`secret` nomme le Secret Kubernetes qui porte les identifiants. Si
+`infisicalKeys` est fourni (exactement deux noms : `[accessKeyId,
+secretAccessKey]` dans Infisical), le compilateur écrit l'`InfisicalStaticSecret`
+qui le synchronise depuis le chemin Infisical de la plateforme ; sinon le
+Secret est supposé préexister. Les `egressCIDRs` sont déclarés explicitement
+parce qu'une NetworkPolicy ne filtre pas un nom DNS : à mettre à jour quand
+l'adresse de l'endpoint change. `backup.s3` et `backup.externalS3` sont
+mutuellement exclusifs.
+
 > **CloudNativePG 1.27 et plus :** les binaires `barman-cloud-backup` ne sont
 > plus dans l'image de l'opérateur. La sauvegarde passe par un **plugin** :
 > `spec.plugins`, avec `isWALArchiver: true`. La configuration
