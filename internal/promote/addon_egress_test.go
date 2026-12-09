@@ -292,6 +292,9 @@ func TestCNPGExternalS3Backup(t *testing.T) {
 		"key: accessKeyId",
 		"key: secretAccessKey",
 		"retentionPolicy: 30d",
+		"instanceSidecarConfiguration:",
+		"name: AWS_REQUEST_CHECKSUM_CALCULATION",
+		"value: when_required",
 	} {
 		if !strings.Contains(store, want) {
 			t.Errorf("the external ObjectStore does not carry %q:\n%s", want, store)
