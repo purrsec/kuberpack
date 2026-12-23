@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 )
 
 // Frontend is the BuildKit frontend used by the k3s builder Job.
@@ -29,7 +30,9 @@ type Result struct {
 	Frontend string
 }
 
-// Prepare runs `railpack prepare`. Exit 75 is retried once; exit 1 is final.
+// Prepare runs `railpack prepare`. Exit 75 and transient toolchain
+// downloads (e.g. mise fetching from GitHub Releases answering 403/429/5xx)
+// are retried once; other failures are final.
 func Prepare(ctx context.Context, req Request) (Result, error) {
 	if req.Dir == "" {
 		return Result{}, fmt.Errorf("railpack directory is empty")
@@ -123,7 +126,39 @@ func (e *prepareError) Error() string {
 
 func isTransient(err error) bool {
 	var pe *prepareError
-	return errors.As(err, &pe) && pe.code == transientExit
+	if !errors.As(err, &pe) {
+		return false
+	}
+	if pe.code == transientExit {
+		return true
+	}
+	return transientDownloadError(pe.msg)
+}
+
+// transientDownloadError reports whether a failed prepare looks like a
+// transient fetch of the toolchain (mise) rather than a bad source tree.
+// A 403 from GitHub Releases is rate limiting, not a build defect: retrying
+// once avoids failing a whole delivery on a shared-egress hiccup.
+func transientDownloadError(msg string) bool {
+	for _, marker := range []string{
+		"unexpected status 403",
+		"unexpected status 429",
+		"unexpected status 500",
+		"unexpected status 502",
+		"unexpected status 503",
+		"unexpected status 504",
+		"Failed to ensure mise",
+		"failed to download",
+		"connection reset by peer",
+		"i/o timeout",
+		"TLS handshake timeout",
+		"temporary failure in name resolution",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func readSuccess(path string) (bool, error) {

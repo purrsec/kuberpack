@@ -95,6 +95,29 @@ class Contracts:
             time.sleep(2)
         raise TimeoutError(f"{name} timed out: {last}")
 
+    def webhook_delivery_ready(self, commit, expected_secret):
+        """Poll the application and fail fast on a failed webhook build.
+
+        The version check alone waits the full timeout when the build Job
+        itself failed (e.g. a transient 403 fetching mise): surface that
+        build's error immediately instead. A lookup failure is not fatal
+        here: keep polling until the deadline.
+        """
+        try:
+            builds = self.cli("builds", "list", "--service=web")["builds"]
+        except Exception:
+            builds = []
+        for build in builds:
+            if build.get("commit_sha") == commit and build.get("status") == "failed":
+                raise RuntimeError("webhook build for %s failed: %s" % (commit, build.get("error") or "unknown error"))
+        try:
+            body = self.application()
+        except (OSError, urllib.error.URLError):
+            return None
+        if body.get("version") == "two" and body.get("secret_sha256") == expected_secret:
+            return body
+        return None
+
     def cli(self, *args, token=None, timeout=600):
         env = dict(self.environment, KUBERPACK_API_URL=self.api, KUBERPACK_API_TOKEN=token or self.token,
                    KUBECONFIG="/tmp/no-developer-kubernetes-access")
@@ -356,7 +379,7 @@ HTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler).serve_forever()
         self.wait("rotation reaches the pod through the real operator and reloader", lambda: self.application().get("secret_sha256") == rotated)
         self.check("secret rotation replaced the pod", any(p["metadata"]["uid"] not in before_uids for p in self.pods()), True)
         next_commit = self.push_source("two")
-        self.wait("signed forge webhook builds and deploys the new source", lambda: self.application().get("version") == "two", timeout=420)
+        self.wait("signed forge webhook builds and deploys the new source", lambda: self.webhook_delivery_ready(next_commit, rotated), timeout=420)
         self.check("webhook delivery retains the rotated secret", self.application()["secret_sha256"], rotated)
         builds = self.cli("builds", "list", "--service=web")["builds"]
         self.check("webhook built the pushed commit", any(b["commit_sha"] == next_commit and b["status"] == "succeeded" for b in builds), True)
@@ -379,6 +402,9 @@ HTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler).serve_forever()
                    detail=self.fingerprint_drift(before, after))
         self.check("reinstallation creates no GitOps commits", (self.remote_revision("platform"), self.remote_revision("applications")), revisions)
         self.check("reinstalled API remains scoped", self.cli("whoami")["role"], "maintainer")
+        # Poll instead of a single shot: the rolling update can still be
+        # serving the previous version's pod when the reinstall returns.
+        self.wait("reinstalled delivery remains available", lambda: self.application().get("version") == "two", timeout=120)
         self.check("reinstalled delivery remains available", self.application()["version"], "two")
         self.administrator_cli("projects", "create", "remove-me", "--yes")
         revoked = self.issue_token("reader", project="remove-me")
